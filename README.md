@@ -178,7 +178,10 @@ implementation.
 For FP32, pass a boolean `time_mask` of shape `(n_rfi, n_time)` to `eval`
 to select each satellite’s visible output cells. Amplitude interpolation
 uses the original stencil, including hidden neighbours at rise and set.
-The mask applies to the forward pass and both differentiation modes.
+Pass `freq_mask` to select a band per satellite (boolean shape `(n_rfi, n_freq)`)
+or one shared band (`(n_freq,)`). Supply either mask alone or both together.
+The forward pass, JVP and VJP select output cells before doing pair work.
+An active channel can still read neighbouring input amplitudes across a band edge.
 
 GPU scratch is bounded by the `scratch_mb` argument of `eval` (256 MiB by
 default), with time chunks and, when necessary, frequency chunks. A smaller

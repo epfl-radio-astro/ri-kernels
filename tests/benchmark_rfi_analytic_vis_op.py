@@ -37,7 +37,12 @@ def main():
     parser.add_argument("--time-mask", action="store_true",
                         help="Compare per-satellite scan and uniform branch for 20s passes "
                              "over 300 one-second cells (overrides --cells).")
+    parser.add_argument("--active-channels", type=int,
+                        help="With --time-mask, give each source a band of this many channels")
     options = parser.parse_args()
+    if options.active_channels is not None and (
+            not options.time_mask or not 1 <= options.active_channels <= options.channels):
+        parser.error("--active-channels requires --time-mask and a width between 1 and --channels")
     if options.time_mask:
         if options.precision != "float32" or options.with_reference:
             parser.error("--time-mask compares the two compiled FP32 implementations")
@@ -62,9 +67,17 @@ def main():
                 starts = np.linspace(0, 280, options.sources, dtype=int)
                 times = np.arange(300)
                 mask = jnp.asarray((starts[:, None] <= times) & (times < starts[:, None] + 20))
+                scan_mask = mask
+                mask_options = dict(time_mask=mask)
+                if options.active_channels is not None:
+                    starts_f = np.arange(options.sources) % (options.channels - options.active_channels + 1)
+                    offsets = np.arange(options.channels) - starts_f[:, None]
+                    bands = jnp.asarray((offsets >= 0) & (offsets < options.active_channels))
+                    scan_mask = bands[:, :, None] & mask[:, None, :]
+                    mask_options["freq_mask"] = bands
                 operators = [
-                    ("per-satellite-scan", partial(per_satellite_masked_sum, op, time_mask=mask), args),
-                    ("uniform-branch", partial(op.eval, time_mask=mask), args),
+                    ("per-satellite-scan", partial(per_satellite_masked_sum, op, time_mask=scan_mask), args),
+                    ("uniform-branch", partial(op.eval, **mask_options), args),
                 ]
             else:
                 operators = [(name, op.eval, args) for name, op, args in operators]
@@ -109,6 +122,7 @@ def main():
                     print(json.dumps(dict(operator=name, derivative=kind, antennas=na,
                         device=device.device_kind, jax=jax.__version__, precision=options.precision,
                         sources=options.sources, channels=options.channels, cells=options.cells,
+                        active_channels=options.active_channels,
                         iterations=options.iterations, seconds_median=float(np.median(timings)),
                         seconds_min=min(timings))), flush=True)
 

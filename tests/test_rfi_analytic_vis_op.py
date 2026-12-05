@@ -511,23 +511,36 @@ def test_multi_device_cpu_pmap():
         assert_close(grads[i], ref_grad, jnp.float64)
 
 
-@pytest.mark.parametrize("pattern", ["passes", "empty", "full"])
-def test_time_mask(pattern, device):
+@pytest.mark.parametrize("pattern", ["passes", "empty", "full", "bands", "both", "shared", "no_channels"])
+def test_cell_masks(pattern, device):
     # A source rises at cell 2 and sets after cell 3. Source 1 overlaps it,
     # source 2 never appears, and both observation endpoints are invisible.
     mask = np.array([[0, 0, 1, 1, 0, 0, 0], [0, 0, 0, 1, 1, 1, 0],
                      [0, 0, 0, 0, 0, 0, 0]], dtype=bool)
-    if pattern != "passes":
+    if pattern in ("empty", "full"):
         mask.fill(pattern == "full")
-    active = jnp.asarray(mask)
+    bands = np.array([[0, 0, 1, 1, 0, 0, 0], [1, 0, 0, 1, 0, 1, 1],
+                      [0, 0, 0, 0, 0, 0, 0]], dtype=bool)
+    if pattern == "no_channels":
+        bands.fill(False)
+    if pattern in ("bands", "shared", "no_channels"):
+        band = bands[0] if pattern == "shared" else bands
+        options = dict(freq_mask=band)
+        active = jnp.broadcast_to(band, bands.shape)[:, :, None]
+    elif pattern == "both":
+        options = dict(time_mask=mask, freq_mask=bands)
+        active = jnp.asarray(mask[:, None, :] & bands[:, :, None])
+    else:
+        options = dict(time_mask=mask)
+        active = jnp.asarray(mask)
     # Sparse/reversed baselines and a partial tile. At 1 MiB the GPU
     # transpose reuses its partial buffers across chunks.
     args = make_inputs(jnp.float32, jnp.complex64, n_ant=65, n_rfi=3,
-                       n_freq=7, n_time=7, n_int_f=4)
+                       n_freq=7, n_time=7, n_int_f=12)
     a1, a2 = np.array([0, 64, 31, 32]), np.array([64, 0, 32, 32])
     op = RFIAnalyticVisOp(65, a1, a2)
     da, dp, dd, g = perturbations(args, len(a1))
-    actual = kernel_results(op, args, da, dp, dd, g, time_mask=active, scratch_mb=1)
+    actual = kernel_results(op, args, da, dp, dd, g, **options, scratch_mb=1)
 
     def baseline(a, p, d):
         return per_satellite_masked_sum(op, a, p, d, *args[3:], time_mask=active)
@@ -540,7 +553,11 @@ def test_time_mask(pattern, device):
     reference = Results(value, amp_dot, phase_dot, delay_dot, full_dot, bars[0], bars[1], *bars)
     for result, expected_value in zip(actual, reference):
         assert_close(result, expected_value, jnp.float32)
-    if pattern == "passes":
+    if pattern in ("bands", "both", "shared"):
+        for f in (1, 4):  # adjacent masked input channels in source 0's stencil
+            assert np.any(np.abs(actual.full_amp_bar[:, 0, f, :]) > 1e-6)
+            np.testing.assert_array_equal(actual.full_phase_bar[:, 0, f, :], 0)
+    if pattern in ("passes", "both"):
         for t in (1, 4):  # hidden input samples on either side of source 0
             assert np.any(np.abs(actual.full_amp_bar[:, 0, :, t]) > 1e-6)
             np.testing.assert_array_equal(actual.full_phase_bar[:, 0, :, t], 0)
@@ -548,10 +565,15 @@ def test_time_mask(pattern, device):
         np.testing.assert_array_equal(actual.full_amp_bar[:, 2], 0)
 
 
-def test_time_mask_validation():
+def test_mask_validation():
     op = RFIAnalyticVisOp(2, np.array([0]), np.array([1]))
     args = make_inputs(jnp.float32, jnp.complex64, n_ant=2)
     with pytest.raises(ValueError, match="time_mask shape"):
         jax.eval_shape(lambda: op.eval(*args, time_mask=jnp.ones((1, 1), bool)))
     with pytest.raises(TypeError, match="boolean mask"):
         jax.eval_shape(lambda: op.eval(*args, time_mask=jnp.ones(args[0].shape[1::2])))
+
+    with pytest.raises(ValueError, match="freq_mask shape"):
+        jax.eval_shape(lambda: op.eval(*args, freq_mask=jnp.ones((1, 1), bool)))
+    with pytest.raises(TypeError, match="boolean mask"):
+        jax.eval_shape(lambda: op.eval(*args, freq_mask=jnp.ones(args[0].shape[2])))
