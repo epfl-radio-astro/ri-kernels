@@ -136,7 +136,7 @@ class RFIAnalyticVisOp:
 
     def eval(self, amp, phase, delay_us, w_freq, start_freq, g_time,
              start_time, dnu_mhz, int_time, freq_mhz, *, segments=2, terms=6,
-             cubic_terms=3, scratch_mb=SCRATCH_MB):
+             cubic_terms=3, scratch_mb=SCRATCH_MB, time_mask=None, freq_mask=None):
         """Return complex (n_bl, n_freq, n_time) visibilities.
 
         amp and phase have shape (n_ant, n_rfi, n_freq, n_time); delay_us
@@ -145,6 +145,13 @@ class RFIAnalyticVisOp:
         casting. All three are differentiated, the delay in the orders the
         closed form carries (below); everything after delay_us is a constant.
         freq_mhz and dnu_mhz are in MHz, not config.freqs' Hz.
+
+        time_mask is an optional FP32-path boolean array (n_rfi, n_time).
+        It selects output cells per source after interpolation. Visible cells
+        still read the full amplitude stencil across rise and set.
+        freq_mask selects output channels, with shape (n_rfi, n_freq) or
+        (n_freq,) for a shared band. A cell contributes when both supplied
+        masks are true. Input amplitude stencils can cross either mask edge.
 
         g_time[t,l,m] holds monomial coefficients in x = 2*tau/int_time,
         including shifted edge stencils. w_freq[f,k,u] holds the interpolation
@@ -173,10 +180,20 @@ class RFIAnalyticVisOp:
                           scratch_mb=scratch_mb)
         stop = jax.lax.stop_gradient
         int_time = jnp.asarray(int_time, dtype=None if hasattr(int_time, "dtype") else phase.dtype)
+        mask_operand = () if time_mask is None else (jnp.asarray(time_mask),)
+        if freq_mask is not None:
+            # The two optional FFI operands are positional, time then frequency.
+            if time_mask is None:
+                mask_operand = (jnp.ones((amp.shape[1], amp.shape[3]), dtype=bool),)
+            freq_mask = jnp.asarray(freq_mask)
+            if freq_mask.shape == (amp.shape[2],):
+                freq_mask = jnp.broadcast_to(freq_mask, amp.shape[1:3])
+            mask_operand += (freq_mask,)
         return rfi_analytic_vis_op.bind(
             *self.indices, amp, phase, delay_us, stop(w_freq),
             start_freq, stop(g_time), start_time, stop(dnu_mhz), stop(int_time),
-            stop(freq_mhz), segments=segments, terms=terms, cubic_terms=cubic_terms,
+            stop(freq_mhz), *mask_operand,
+            segments=segments, terms=terms, cubic_terms=cubic_terms,
             scratch_mb=scratch_mb,
         )
 
@@ -239,7 +256,7 @@ _ARRAY_NAMES = (
 )
 
 
-def _validate(amp, phase, delay, w_freq, start_freq, g_time, start_time, dnu, int_time, freqs):
+def _validate(amp, phase, delay, w_freq, start_freq, g_time, start_time, dnu, int_time, freqs, time_mask=None, freq_mask=None):
     suffix = _dtype_suffix(amp.dtype, phase.dtype)
     real = jnp.dtype(phase.dtype)
     for name, x in (("delay_us", delay), ("w_freq", w_freq), ("g_time", g_time),
@@ -257,6 +274,13 @@ def _validate(amp, phase, delay, w_freq, start_freq, g_time, start_time, dnu, in
     if len(dnu.shape) != 1 or dnu.shape[0] < 1:
         raise ValueError("dnu_mhz must be a nonempty vector")
     n_ant, n_rfi, n_freq, n_time = amp.shape
+    for name, mask, size in (("time_mask", time_mask, n_time), ("freq_mask", freq_mask, n_freq)):
+        if mask is None:
+            continue
+        if real != jnp.float32 or mask.dtype != jnp.bool_:
+            raise TypeError(f"{name} requires FP32 inputs and a boolean mask")
+        if mask.shape != (n_rfi, size):
+            raise ValueError(f"Expected {name} shape {(n_rfi, size)}; got {mask.shape}")
     expected = {
         "phase": amp.shape,
         "delay_us": (n_ant, n_rfi, n_time, delay.shape[-1] if len(delay.shape) == 4 else -1),
@@ -350,7 +374,7 @@ rfi_analytic_full_transpose_op.def_impl(partial(xla.apply_primitive, rfi_analyti
 def _full_transpose_abstract(*args, **options):
     _validate_options(**options)
     a1, arrays, g = args[0], args[N_IDX:N_IDX + 10], args[N_IDX + 10]
-    _validate(*arrays)
+    _validate(*arrays, *args[N_IDX + 11:])
     _validate_indices(args)
     _validate_like("visibility cotangent", _output_aval(a1, arrays[0]), g)
     amp, phase, delay = arrays[:3]
@@ -413,10 +437,18 @@ for _platform in ("cpu", "cuda", "rocm"):
     mlir.register_lowering(rfi_analytic_jvp_op, _jvp_lowering("jvp", _platform), platform=_platform)
 
 
+def _bind_transpose(indices, primals, g, **options):
+    # The optional masks follow all required operands, including the cotangent.
+    required = len(_ARRAY_NAMES)
+    return rfi_analytic_full_transpose_op.bind(
+        *indices, *primals[:required], g, *primals[required:], **options
+    )
+
+
 def _jvp_transpose(g, *args, **options):
     indices, amp, rest = args[:N_IDX], args[N_IDX], args[N_IDX + 2:]
-    amp_bar, _, _ = rfi_analytic_full_transpose_op.bind(
-        *indices, amp, *rest, g, delay_grad=False, **options
+    amp_bar, _, _ = _bind_transpose(
+        indices, (amp, *rest), g, delay_grad=False, **options
     )
     # One cotangent, for the linear input amp_dot; every other input, the
     # phase among them, is a constant of the linear map.
@@ -459,8 +491,8 @@ def _full_jvp_transpose(g, *args, **options):
     # The delay's cotangent is wanted only when its tangent is a linear input
     # of the map being transposed; a known tangent is a constant of it.
     delay_grad = options.pop("delay_grad") and ad.is_undefined_primal(delay_dot)
-    amp_bar, phase_bar, delay_bar = rfi_analytic_full_transpose_op.bind(
-        *indices, amp, phase, delay, *tables, g, delay_grad=delay_grad, **options
+    amp_bar, phase_bar, delay_bar = _bind_transpose(
+        indices, (amp, phase, delay, *tables), g, delay_grad=delay_grad, **options
     )
     # Cotangents for the linear inputs, at their tangent slots.
     delay_bar = delay_bar if delay_grad else None

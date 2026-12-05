@@ -41,6 +41,7 @@ __global__ void analytic_materialise(AnalyticViews<T> v, Cplx<T> *s, Cplx<T> *ds
     const auto u = z % nu; z /= nu;
     const auto r = z % nr; z /= nr;
     const auto t = chunk.t0 + z % chunk.n_tc, f = chunk.f0 + z / chunk.n_tc;
+    if (!v.active(r, f, t)) continue;
     s[index] = analytic_coefficient(v, v.amp, ant, r, f, t, u, m);
     if constexpr (JVP) ds[index] = analytic_coefficient(v, v.amp_dot, ant, r, f, t, u, m);
   }
@@ -132,6 +133,8 @@ __global__ void analytic_tiles(AnalyticViews<T> v, const Cplx<T> *s,
       const auto t = chunk.t0 + cell % chunk.n_tc, f = chunk.f0 + cell / chunk.n_tc;
       Cplx<T> acc[pairs_per_thread] = {};
       for (std::int64_t r = 0; r < nr; ++r) {
+        // Uniform across the block, before any staging or barriers.
+        if (!v.active(r, f, t)) continue;
         // Every pair this block forms draws on 64 antennas, and the whole
         // cell reuses them. Read them once here rather than twice per pair:
         // the gather is by antenna, so each warp would otherwise pull a
@@ -298,6 +301,7 @@ __global__ void analytic_gather(AnalyticViews<T> v, const Cplx<T> *partials,
       const auto k = f - v.sf(fc);
       if (k < 0 || k >= v.wf.shape[1]) continue;
       for (auto tc = t_begin; tc < t_end; ++tc) {
+        if (!v.active(r, fc, tc)) continue;  // Mask the contributing cell, not its input stencil.
         const auto l = t - v.st(tc);
         if (l < 0 || l >= v.gt.shape[1]) continue;
         const auto cell = (fc - chunk.f0) * chunk.n_tc + tc - chunk.t0;
@@ -328,7 +332,8 @@ __global__ void analytic_gather_phase(AnalyticViews<T> v, const T *partials,
     const auto r = z % nr; z /= nr;
     const auto t = chunk.t0 + z % chunk.n_tc, f = chunk.f0 + z / chunk.n_tc;
     T total = 0;
-    for (std::int64_t tile = 0; tile < ntiles; ++tile) total += partials[index * ntiles + tile];
+    if (v.active(r, f, t))
+      for (std::int64_t tile = 0; tile < ntiles; ++tile) total += partials[index * ntiles + tile];
     out(ant, r, f, t) = total;
   }
 }
@@ -353,6 +358,7 @@ __global__ void analytic_gather_delay(AnalyticViews<T> v, const T *partials,
     T total = 0;
     if (k < kAnalyticOrders)
       for (std::int64_t fc = 0; fc < chunk.n_fc; ++fc) {
+        if (!v.active(r, chunk.f0 + fc, chunk.t0 + tc)) continue;
         const auto cell = fc * chunk.n_tc + tc;
         const auto o = ((((cell * nr + r) * na + ant) * kAnalyticOrders) + k) * ntiles;
         for (std::int64_t tile = 0; tile < ntiles; ++tile) total += partials[o + tile];
@@ -460,7 +466,8 @@ ffi::Error analytic_gpu_dispatch(cudaStream_t stream, ffi::ScratchAllocator &scr
     ffi::Buffer<A, 3> cot, ffi::Result<ffi::Buffer<A, Mode == 3 ? 4 : 3>> out,
     ffi::Result<ffi::Buffer<R, 4>> *phase_bar, ffi::Result<ffi::Buffer<R, 4>> *delay_bar,
     std::int64_t segments, std::int64_t terms, std::int64_t cubic_terms,
-    std::int64_t scratch_mb, bool delay_grad) {
+    std::int64_t scratch_mb, bool delay_grad, std::optional<ffi::BufferR2<ffi::PRED>> time_mask = std::nullopt,
+    std::optional<ffi::BufferR2<ffi::PRED>> freq_mask = std::nullopt) {
   const AnalyticOptions options{segments, terms, cubic_terms};
   auto status = analytic_validate(a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay,
                                  delay_dot, wf, sf, gt, st, dnu, duration, freq, options, false);
@@ -483,6 +490,16 @@ ffi::Error analytic_gpu_dispatch(cudaStream_t stream, ffi::ScratchAllocator &scr
   }
   auto v = analytic_views<T>(a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay,
                              delay_dot, wf, sf, gt, st, dnu, duration, freq, options);
+  if (time_mask) {
+    if (time_mask->dimensions()[0] != a[1] || time_mask->dimensions()[1] != a[3])
+      return ffi::Error::InvalidArgument("time_mask must have shape (n_rfi, n_time)");
+    v.time_mask = time_mask->typed_data();
+  }
+  if (freq_mask) {
+    if (freq_mask->dimensions()[0] != a[1] || freq_mask->dimensions()[1] != a[2])
+      return ffi::Error::InvalidArgument("freq_mask must have shape (n_rfi, n_freq)");
+    v.freq_mask = freq_mask->typed_data();
+  }
   auto output = reinterpret_cast<Cplx<T> *>(out->typed_data());
   auto cotangent = reinterpret_cast<const Cplx<T> *>(cot.typed_data());
   T *phase_output = Mode == 3 ? (*phase_bar)->typed_data() : nullptr;
