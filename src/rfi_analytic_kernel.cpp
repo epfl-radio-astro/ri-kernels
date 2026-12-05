@@ -27,6 +27,7 @@ void analytic_cpu_cells(std::int64_t begin, std::int64_t end,
     const auto f = cell / nt, t = cell % nt;
     for (std::int64_t bl = 0; bl < nb; ++bl) out(bl, f, t) = {0, 0};
     for (std::int64_t r = 0; r < nr; ++r) {
+      if (!v.active(r, t)) continue;
       for (std::int64_t u = 0; u < nu; ++u) {
         for (std::int64_t m = 0; m < nm; ++m) {
           for (std::int64_t ant = 0; ant < na; ++ant) {
@@ -88,6 +89,7 @@ void analytic_cpu_transpose(std::int64_t begin, std::int64_t end,
     }
     for (std::int64_t f = 0; f < nf; ++f) {
       for (std::int64_t t = 0; t < nt; ++t) {
+        if (!v.active(r, t)) continue;
         for (std::int64_t u = 0; u < nu; ++u) {
           for (std::int64_t m = 0; m < nm; ++m)
             for (std::int64_t ant = 0; ant < na; ++ant) {
@@ -150,7 +152,7 @@ ffi::Future analytic_cpu_dispatch(ffi::ThreadPool pool,
     ffi::Buffer<A, 3> cot, ffi::Result<ffi::Buffer<A, Mode == 3 ? 4 : 3>> out,
     ffi::Result<ffi::Buffer<R, 4>> *phase_bar, ffi::Result<ffi::Buffer<R, 4>> *delay_bar,
     std::int64_t segments, std::int64_t terms, std::int64_t cubic_terms, std::int64_t,
-    bool delay_grad) {
+    bool delay_grad, std::optional<ffi::BufferR2<ffi::PRED>> time_mask = std::nullopt) {
   constexpr bool Transpose = Mode == 3, Phase = Mode >= 2;
   const AnalyticOptions options{segments, terms, cubic_terms};
   auto status = analytic_validate(a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay,
@@ -158,8 +160,13 @@ ffi::Future analytic_cpu_dispatch(ffi::ThreadPool pool,
   if (!status.success()) return completed_future(std::move(status));
   const auto a = amp.dimensions();
   const bool defaults = analytic_is_default(gt.dimensions()[2], options);
-  const auto v = analytic_views<T>(a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay,
+  auto v = analytic_views<T>(a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay,
                                   delay_dot, wf, sf, gt, st, dnu, duration, freq, options);
+  if (time_mask) {
+    if (time_mask->dimensions()[0] != a[1] || time_mask->dimensions()[1] != a[3])
+      return completed_future(ffi::Error::InvalidArgument("time_mask must have shape (n_rfi, n_time)"));
+    v.time_mask = time_mask->typed_data();
+  }
   if constexpr (Transpose) {
     if (!analytic_same_shape(amp, *out) || cot.dimensions()[0] != a1.element_count() ||
         cot.dimensions()[1] != a[2] || cot.dimensions()[2] != a[3])

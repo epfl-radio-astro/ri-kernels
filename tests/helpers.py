@@ -2,6 +2,7 @@
 
 from collections import namedtuple
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -193,3 +194,15 @@ def assert_analytic_close(actual, expected, real):
     tolerance = 3e-5 if real == jnp.float32 else 5e-10
     scale = max(float(np.max(np.abs(expected), initial=0)), 1.0)
     np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance * scale)
+
+
+def per_satellite_masked_sum(op, amp, phase, delay, *tables, time_mask, **options):
+    """TABASCAL baseline: evaluate each satellite densely, then mask its visibility."""
+    def step(total, source):
+        a, p, d, active = source
+        vis = op.eval(a[:, None], p[:, None], d[:, None], *tables, **options)
+        return total + jnp.where(active, vis, 0), None
+
+    initial = jnp.zeros((op.a1.size, *amp.shape[2:]), amp.dtype)
+    sources = tuple(jnp.swapaxes(x, 0, 1) for x in (amp, phase, delay))
+    return jax.lax.scan(step, initial, (*sources, time_mask))[0]

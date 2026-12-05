@@ -2,10 +2,12 @@
 
 Run from a built checkout with, for example:
   python tests/benchmark_rfi_analytic_vis_op.py --antennas 256 512 --iterations 100
+  python tests/benchmark_rfi_analytic_vis_op.py --time-mask --sources 8 --antennas 64
 Compilation and warmup are excluded; production orbit data are still needed
 for the scientific accuracy and end-to-end optimisation comparison.
 """
 import argparse
+from functools import partial
 import json
 import time
 
@@ -15,6 +17,7 @@ import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
+from helpers import per_satellite_masked_sum
 from test_rfi_analytic_vis_op import make_inputs, make_baselines
 from ri_kernels.jax_api import RFIAnalyticVisOp, RFIAnalyticVisOpRef
 
@@ -31,7 +34,14 @@ def main():
     # beside it: the kernel exists because expressing the moment recurrence in
     # JAX costs sequential array launches that a kernel does in registers.
     parser.add_argument("--with-reference", action="store_true")
+    parser.add_argument("--time-mask", action="store_true",
+                        help="Compare per-satellite scan and uniform branch for 20s passes "
+                             "over 300 one-second cells (overrides --cells).")
     options = parser.parse_args()
+    if options.time_mask:
+        if options.precision != "float32" or options.with_reference:
+            parser.error("--time-mask compares the two compiled FP32 implementations")
+        options.cells = 300
     device = next((d for d in jax.devices() if d.platform != "cpu"), None)
     if device is None:
         parser.error("This benchmark requires a GPU")
@@ -46,10 +56,22 @@ def main():
             if options.with_reference:
                 operators.append(("jax-analytic", RFIAnalyticVisOpRef(na, a1, a2),
                                   make_inputs(real, complex_, **shape)))
-            for name, op, args in operators:
-                fn = lambda a: op.eval(a, *args[1:])
-                fn2 = lambda a, p: op.eval(a, p, *args[2:])
-                fn3 = lambda a, p, d: op.eval(a, p, d, *args[3:])
+            if options.time_mask:
+                _, op, args = operators[0]
+                args[8] = jnp.asarray(1., real)
+                starts = np.linspace(0, 280, options.sources, dtype=int)
+                times = np.arange(300)
+                mask = jnp.asarray((starts[:, None] <= times) & (times < starts[:, None] + 20))
+                operators = [
+                    ("per-satellite-scan", partial(per_satellite_masked_sum, op, time_mask=mask), args),
+                    ("uniform-branch", partial(op.eval, time_mask=mask), args),
+                ]
+            else:
+                operators = [(name, op.eval, args) for name, op, args in operators]
+            for name, evaluate, args in operators:
+                fn = lambda a: evaluate(a, *args[1:])
+                fn2 = lambda a, p: evaluate(a, p, *args[2:])
+                fn3 = lambda a, p, d: evaluate(a, p, d, *args[3:])
                 tangent = jnp.full_like(args[0], .3 + .7j)
                 phase_tangent = jnp.full_like(args[1], .1)
                 delay_tangent = jnp.full_like(args[2], 1e-3)

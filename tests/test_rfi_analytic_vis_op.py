@@ -13,6 +13,7 @@ from helpers import (
     assert_analytic_close as assert_close,
     make_analytic_baselines as make_baselines,
     make_analytic_inputs as make_inputs,
+    per_satellite_masked_sum,
     upcast,
 )
 from ri_kernels.jax_api.rfi_analytic_vis_op import (
@@ -508,3 +509,49 @@ def test_multi_device_cpu_pmap():
         ref_val, ref_grad = loss_and_grad(amps[i])
         assert_close(vals[i], ref_val, jnp.float64)
         assert_close(grads[i], ref_grad, jnp.float64)
+
+
+@pytest.mark.parametrize("pattern", ["passes", "empty", "full"])
+def test_time_mask(pattern, device):
+    # A source rises at cell 2 and sets after cell 3. Source 1 overlaps it,
+    # source 2 never appears, and both observation endpoints are invisible.
+    mask = np.array([[0, 0, 1, 1, 0, 0, 0], [0, 0, 0, 1, 1, 1, 0],
+                     [0, 0, 0, 0, 0, 0, 0]], dtype=bool)
+    if pattern != "passes":
+        mask.fill(pattern == "full")
+    active = jnp.asarray(mask)
+    # Sparse/reversed baselines and a partial tile. At 1 MiB the GPU
+    # transpose reuses its partial buffers across chunks.
+    args = make_inputs(jnp.float32, jnp.complex64, n_ant=65, n_rfi=3,
+                       n_freq=7, n_time=7, n_int_f=4)
+    a1, a2 = np.array([0, 64, 31, 32]), np.array([64, 0, 32, 32])
+    op = RFIAnalyticVisOp(65, a1, a2)
+    da, dp, dd, g = perturbations(args, len(a1))
+    actual = kernel_results(op, args, da, dp, dd, g, time_mask=active, scratch_mb=1)
+
+    def baseline(a, p, d):
+        return per_satellite_masked_sum(op, a, p, d, *args[3:], time_mask=active)
+    a, p, d = args[:3]
+    value, full_dot = jax.jvp(baseline, (a, p, d), (da, dp, dd))
+    amp_dot = jax.jvp(lambda x: baseline(x, p, d), (a,), (da,))[1]
+    phase_dot = jax.jvp(lambda x: baseline(a, x, d), (p,), (dp,))[1]
+    delay_dot = jax.jvp(lambda x: baseline(a, p, x), (d,), (dd,))[1]
+    bars = jax.vjp(baseline, a, p, d)[1](g)
+    reference = Results(value, amp_dot, phase_dot, delay_dot, full_dot, bars[0], bars[1], *bars)
+    for result, expected_value in zip(actual, reference):
+        assert_close(result, expected_value, jnp.float32)
+    if pattern == "passes":
+        for t in (1, 4):  # hidden input samples on either side of source 0
+            assert np.any(np.abs(actual.full_amp_bar[:, 0, :, t]) > 1e-6)
+            np.testing.assert_array_equal(actual.full_phase_bar[:, 0, :, t], 0)
+            np.testing.assert_array_equal(actual.delay_bar[:, 0, t, :], 0)
+        np.testing.assert_array_equal(actual.full_amp_bar[:, 2], 0)
+
+
+def test_time_mask_validation():
+    op = RFIAnalyticVisOp(2, np.array([0]), np.array([1]))
+    args = make_inputs(jnp.float32, jnp.complex64, n_ant=2)
+    with pytest.raises(ValueError, match="time_mask shape"):
+        jax.eval_shape(lambda: op.eval(*args, time_mask=jnp.ones((1, 1), bool)))
+    with pytest.raises(TypeError, match="boolean mask"):
+        jax.eval_shape(lambda: op.eval(*args, time_mask=jnp.ones(args[0].shape[1::2])))

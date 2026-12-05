@@ -175,6 +175,11 @@ six-term, three-cubic-term path has unrolled moment orders so its CUDA
 recurrence can stay in registers. Wider configurations use a bounded general
 implementation.
 
+For FP32, pass a boolean `time_mask` of shape `(n_rfi, n_time)` to `eval`
+to select each satellite’s visible output cells. Amplitude interpolation
+uses the original stencil, including hidden neighbours at rise and set.
+The mask applies to the forward pass and both differentiation modes.
+
 GPU scratch is bounded by the `scratch_mb` argument of `eval` (256 MiB by
 default), with time chunks and, when necessary, frequency chunks. A smaller
 budget means more chunks, and each chunk of a transpose passes over the whole
@@ -188,6 +193,8 @@ After building on the GPU host, run:
 ```bash
 python -m pytest tests/test_rfi_analytic_vis_op.py
 python tests/benchmark_rfi_analytic_vis_op.py --antennas 256 512 --iterations 100
+# Compare the dense per-satellite scan and the uniform branch on staggered 20 s passes in 300 s.
+python tests/benchmark_rfi_analytic_vis_op.py --time-mask --sources 4 --antennas 64 --channels 2 --iterations 20
 ```
 
 The analytic tests compare both precisions and the amplitude, phase and delay
