@@ -39,7 +39,12 @@ def main():
                              "over 300 one-second cells (overrides --cells).")
     parser.add_argument("--active-channels", type=int,
                         help="With --time-mask, give each source a band of this many channels")
+    parser.add_argument("--pass-starts", type=int, nargs="+", metavar="CELL",
+                        help="With --time-mask, specify one 20-cell pass start per source")
     options = parser.parse_args()
+    if options.pass_starts is not None and (
+            not options.time_mask or len(options.pass_starts) != options.sources):
+        parser.error("--pass-starts requires --time-mask and one start per source")
     if options.active_channels is not None and (
             not options.time_mask or not 1 <= options.active_channels <= options.channels):
         parser.error("--active-channels requires --time-mask and a width between 1 and --channels")
@@ -64,7 +69,8 @@ def main():
             if options.time_mask:
                 _, op, args = operators[0]
                 args[8] = jnp.asarray(1., real)
-                starts = np.linspace(0, 280, options.sources, dtype=int)
+                starts = (np.asarray(options.pass_starts) if options.pass_starts is not None
+                          else np.linspace(0, 280, options.sources, dtype=int))
                 times = np.arange(300)
                 mask = jnp.asarray((starts[:, None] <= times) & (times < starts[:, None] + 20))
                 scan_mask = mask
@@ -79,6 +85,8 @@ def main():
                     ("per-satellite-scan", partial(per_satellite_masked_sum, op, time_mask=scan_mask), args),
                     ("uniform-branch", partial(op.eval, **mask_options), args),
                 ]
+                if options.active_channels is not None:
+                    operators.append(("time-only-control", partial(op.eval, time_mask=mask), args))
             else:
                 operators = [(name, op.eval, args) for name, op, args in operators]
             for name, evaluate, args in operators:
