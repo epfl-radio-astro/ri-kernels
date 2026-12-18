@@ -49,8 +49,8 @@ def main():
             not options.time_mask or not 1 <= options.active_channels <= options.channels):
         parser.error("--active-channels requires --time-mask and a width between 1 and --channels")
     if options.time_mask:
-        if options.precision != "float32" or options.with_reference:
-            parser.error("--time-mask compares the two compiled FP32 implementations")
+        if options.with_reference:
+            parser.error("--time-mask compares the two compiled implementations")
         options.cells = 300
     device = next((d for d in jax.devices() if d.platform != "cpu"), None)
     if device is None:

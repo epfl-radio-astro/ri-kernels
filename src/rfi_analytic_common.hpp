@@ -18,7 +18,6 @@ template <typename T> struct AnalyticViews {
   const bool *freq_mask = nullptr;
 
   TAB_H_D bool active(std::int64_t r, std::int64_t f, std::int64_t t) const {
-    if constexpr (!std::is_same_v<T, float>) return true;
     return (!time_mask || time_mask[r * amp.shape[3] + t]) &&
            (!freq_mask || freq_mask[r * amp.shape[2] + f]);
   }

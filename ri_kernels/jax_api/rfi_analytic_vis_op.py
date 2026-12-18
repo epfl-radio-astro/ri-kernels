@@ -98,6 +98,10 @@ class RFIAnalyticVisOp:
     Nyquist floor.
     """
 
+    # The real dtypes whose eval accepts time_mask and freq_mask. Callers can
+    # read it to tell this from releases that accepted the masks in FP32 only.
+    mask_dtypes = (np.dtype(np.float32), np.dtype(np.float64))
+
     def __init__(self, n_ant, a1, a2):
         a1, a2 = np.asarray(a1), np.asarray(a2)
         if (a1.ndim != 1 or a2.shape != a1.shape or
@@ -146,7 +150,7 @@ class RFIAnalyticVisOp:
         closed form carries (below); everything after delay_us is a constant.
         freq_mhz and dnu_mhz are in MHz, not config.freqs' Hz.
 
-        time_mask is an optional FP32-path boolean array (n_rfi, n_time).
+        time_mask is an optional boolean array (n_rfi, n_time).
         It selects output cells per source after interpolation. Visible cells
         still read the full amplitude stencil across rise and set.
         freq_mask selects output channels, with shape (n_rfi, n_freq) or
@@ -277,8 +281,8 @@ def _validate(amp, phase, delay, w_freq, start_freq, g_time, start_time, dnu, in
     for name, mask, size in (("time_mask", time_mask, n_time), ("freq_mask", freq_mask, n_freq)):
         if mask is None:
             continue
-        if real != jnp.float32 or mask.dtype != jnp.bool_:
-            raise TypeError(f"{name} requires FP32 inputs and a boolean mask")
+        if mask.dtype != jnp.bool_:
+            raise TypeError(f"{name} must be a boolean mask")
         if mask.shape != (n_rfi, size):
             raise ValueError(f"Expected {name} shape {(n_rfi, size)}; got {mask.shape}")
     expected = {

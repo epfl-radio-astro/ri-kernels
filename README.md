@@ -175,7 +175,7 @@ six-term, three-cubic-term path has unrolled moment orders so its CUDA
 recurrence can stay in registers. Wider configurations use a bounded general
 implementation.
 
-For FP32, pass a boolean `time_mask` of shape `(n_rfi, n_time)` to `eval`
+In either precision, pass a boolean `time_mask` of shape `(n_rfi, n_time)` to `eval`
 to select each satellite’s visible output cells. Amplitude interpolation
 uses the original stencil, including hidden neighbours at rise and set.
 Pass `freq_mask` to select a band per satellite (boolean shape `(n_rfi, n_freq)`)

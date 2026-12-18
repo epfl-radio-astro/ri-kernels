@@ -287,13 +287,15 @@ RI_ANALYTIC_RETURN RI_ANALYTIC_IMPL(_fwd, f64)(
     analytic_real1_f64_t dnu,
     ffi::BufferR0<ffi::F64> duration,
     analytic_real1_f64_t freq,
+    std::optional<ffi::BufferR2<ffi::PRED>> time_mask,
+    std::optional<ffi::BufferR2<ffi::PRED>> freq_mask,
     ffi::Result<ffi::BufferR3<ffi::C128>> out,
     std::int64_t segments, std::int64_t terms, std::int64_t cubic_terms,
     std::int64_t scratch_mb) {
   return RI_ANALYTIC_DISPATCH<0, double, ffi::C128, ffi::F64>(
       RI_ANALYTIC_CONTEXT_PASS, a1, a2, pair, tiles, amp, amp, phase, phase, delay, delay,
       wf, sf, gt, st, dnu, duration, freq, *out, out, nullptr, nullptr, segments, terms, cubic_terms,
-      scratch_mb, false);
+      scratch_mb, false, time_mask, freq_mask);
 }
 extern "C" RI_KERNELS_API XLA_FFI_Error *RI_ANALYTIC_NAME(_fwd, f64)(XLA_FFI_CallFrame *);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_fwd, f64),
@@ -316,6 +318,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_fwd, f64),
         .Arg<analytic_real1_f64_t>()
         .Arg<ffi::BufferR0<ffi::F64>>()
         .Arg<analytic_real1_f64_t>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
         .Ret<ffi::BufferR3<ffi::C128>>()
         .Attr<std::int64_t>("segments")
         .Attr<std::int64_t>("terms")
@@ -343,13 +347,15 @@ RI_ANALYTIC_RETURN RI_ANALYTIC_IMPL(_jvp, f64)(
     analytic_real1_f64_t dnu,
     ffi::BufferR0<ffi::F64> duration,
     analytic_real1_f64_t freq,
+    std::optional<ffi::BufferR2<ffi::PRED>> time_mask,
+    std::optional<ffi::BufferR2<ffi::PRED>> freq_mask,
     ffi::Result<ffi::BufferR3<ffi::C128>> out,
     std::int64_t segments, std::int64_t terms, std::int64_t cubic_terms,
     std::int64_t scratch_mb) {
   return RI_ANALYTIC_DISPATCH<1, double, ffi::C128, ffi::F64>(
       RI_ANALYTIC_CONTEXT_PASS, a1, a2, pair, tiles, amp, dot, phase, phase, delay, delay,
       wf, sf, gt, st, dnu, duration, freq, *out, out, nullptr, nullptr, segments, terms, cubic_terms,
-      scratch_mb, false);
+      scratch_mb, false, time_mask, freq_mask);
 }
 extern "C" RI_KERNELS_API XLA_FFI_Error *RI_ANALYTIC_NAME(_jvp, f64)(XLA_FFI_CallFrame *);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_jvp, f64),
@@ -373,6 +379,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_jvp, f64),
         .Arg<analytic_real1_f64_t>()
         .Arg<ffi::BufferR0<ffi::F64>>()
         .Arg<analytic_real1_f64_t>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
         .Ret<ffi::BufferR3<ffi::C128>>()
         .Attr<std::int64_t>("segments")
         .Attr<std::int64_t>("terms")
@@ -402,13 +410,15 @@ RI_ANALYTIC_RETURN RI_ANALYTIC_IMPL(_full_jvp, f64)(
     analytic_real1_f64_t dnu,
     ffi::BufferR0<ffi::F64> duration,
     analytic_real1_f64_t freq,
+    std::optional<ffi::BufferR2<ffi::PRED>> time_mask,
+    std::optional<ffi::BufferR2<ffi::PRED>> freq_mask,
     ffi::Result<ffi::BufferR3<ffi::C128>> out,
     std::int64_t segments, std::int64_t terms, std::int64_t cubic_terms,
     std::int64_t scratch_mb, std::int64_t delay_grad) {
   return RI_ANALYTIC_DISPATCH<2, double, ffi::C128, ffi::F64>(
       RI_ANALYTIC_CONTEXT_PASS, a1, a2, pair, tiles, amp, dot, phase, phase_dot, delay, delay_dot,
       wf, sf, gt, st, dnu, duration, freq, *out, out, nullptr, nullptr, segments, terms, cubic_terms,
-      scratch_mb, delay_grad != 0);
+      scratch_mb, delay_grad != 0, time_mask, freq_mask);
 }
 extern "C" RI_KERNELS_API XLA_FFI_Error *RI_ANALYTIC_NAME(_full_jvp, f64)(XLA_FFI_CallFrame *);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_full_jvp, f64),
@@ -434,6 +444,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_full_jvp, f64),
         .Arg<analytic_real1_f64_t>()
         .Arg<ffi::BufferR0<ffi::F64>>()
         .Arg<analytic_real1_f64_t>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
         .Ret<ffi::BufferR3<ffi::C128>>()
         .Attr<std::int64_t>("segments")
         .Attr<std::int64_t>("terms")
@@ -462,6 +474,8 @@ RI_ANALYTIC_RETURN RI_ANALYTIC_IMPL(_full_transpose, f64)(
     ffi::BufferR0<ffi::F64> duration,
     analytic_real1_f64_t freq,
     ffi::BufferR3<ffi::C128> cot,
+    std::optional<ffi::BufferR2<ffi::PRED>> time_mask,
+    std::optional<ffi::BufferR2<ffi::PRED>> freq_mask,
     ffi::Result<ffi::BufferR4<ffi::C128>> out,
     ffi::Result<ffi::BufferR4<ffi::F64>> phase_bar,
     ffi::Result<ffi::BufferR4<ffi::F64>> delay_bar,
@@ -470,7 +484,7 @@ RI_ANALYTIC_RETURN RI_ANALYTIC_IMPL(_full_transpose, f64)(
   return RI_ANALYTIC_DISPATCH<3, double, ffi::C128, ffi::F64>(
       RI_ANALYTIC_CONTEXT_PASS, a1, a2, pair, tiles, amp, amp, phase, phase, delay, delay,
       wf, sf, gt, st, dnu, duration, freq, cot, out, &phase_bar, &delay_bar, segments, terms,
-      cubic_terms, scratch_mb, delay_grad != 0);
+      cubic_terms, scratch_mb, delay_grad != 0, time_mask, freq_mask);
 }
 extern "C" RI_KERNELS_API XLA_FFI_Error *RI_ANALYTIC_NAME(_full_transpose, f64)(XLA_FFI_CallFrame *);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_full_transpose, f64),
@@ -494,6 +508,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(RI_ANALYTIC_NAME(_full_transpose, f64),
         .Arg<ffi::BufferR0<ffi::F64>>()
         .Arg<analytic_real1_f64_t>()
         .Arg<ffi::BufferR3<ffi::C128>>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
+        .OptionalArg<ffi::BufferR2<ffi::PRED>>()
         .Ret<ffi::BufferR4<ffi::C128>>()
         .Ret<ffi::BufferR4<ffi::F64>>()
         .Ret<ffi::BufferR4<ffi::F64>>()

@@ -511,8 +511,9 @@ def test_multi_device_cpu_pmap():
         assert_close(grads[i], ref_grad, jnp.float64)
 
 
+@pytest.mark.parametrize("real, complex_", [(jnp.float32, jnp.complex64), (jnp.float64, jnp.complex128)])
 @pytest.mark.parametrize("pattern", ["passes", "empty", "full", "bands", "both", "shared", "no_channels"])
-def test_cell_masks(pattern, device):
+def test_cell_masks(pattern, real, complex_, device):
     # A source rises at cell 2 and sets after cell 3. Source 1 overlaps it,
     # source 2 never appears, and both observation endpoints are invisible.
     mask = np.array([[0, 0, 1, 1, 0, 0, 0], [0, 0, 0, 1, 1, 1, 0],
@@ -535,7 +536,7 @@ def test_cell_masks(pattern, device):
         active = jnp.asarray(mask)
     # Sparse/reversed baselines and a partial tile. At 1 MiB the GPU
     # transpose reuses its partial buffers across chunks.
-    args = make_inputs(jnp.float32, jnp.complex64, n_ant=65, n_rfi=3,
+    args = make_inputs(real, complex_, n_ant=65, n_rfi=3,
                        n_freq=7, n_time=7, n_int_f=12)
     a1, a2 = np.array([0, 64, 31, 32]), np.array([64, 0, 32, 32])
     op = RFIAnalyticVisOp(65, a1, a2)
@@ -552,7 +553,7 @@ def test_cell_masks(pattern, device):
     bars = jax.vjp(baseline, a, p, d)[1](g)
     reference = Results(value, amp_dot, phase_dot, delay_dot, full_dot, bars[0], bars[1], *bars)
     for result, expected_value in zip(actual, reference):
-        assert_close(result, expected_value, jnp.float32)
+        assert_close(result, expected_value, real)
     if pattern in ("bands", "both", "shared"):
         for f in (1, 4):  # adjacent masked input channels in source 0's stencil
             assert np.any(np.abs(actual.full_amp_bar[:, 0, f, :]) > 1e-6)
@@ -567,6 +568,7 @@ def test_cell_masks(pattern, device):
 
 def test_mask_validation():
     op = RFIAnalyticVisOp(2, np.array([0]), np.array([1]))
+    assert {jnp.dtype(jnp.float32), jnp.dtype(jnp.float64)} <= set(op.mask_dtypes)
     args = make_inputs(jnp.float32, jnp.complex64, n_ant=2)
     with pytest.raises(ValueError, match="time_mask shape"):
         jax.eval_shape(lambda: op.eval(*args, time_mask=jnp.ones((1, 1), bool)))
