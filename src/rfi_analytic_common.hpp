@@ -14,6 +14,13 @@ template <typename T> struct AnalyticViews {
   Tensor1D<const T *> dnu, freqs;
   const T *int_time;
   AnalyticOptions options;
+  const bool *time_mask = nullptr;
+  const bool *freq_mask = nullptr;
+
+  TAB_H_D bool active(std::int64_t r, std::int64_t f, std::int64_t t) const {
+    return (!time_mask || time_mask[r * amp.shape[3] + t]) &&
+           (!freq_mask || freq_mask[r * amp.shape[2] + f]);
+  }
 };
 
 // Coefficients are laid out antenna-fast.
