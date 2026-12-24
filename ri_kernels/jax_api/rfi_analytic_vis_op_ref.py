@@ -22,9 +22,30 @@ import numpy as np
 from jax import lax
 from jax.scipy.special import fresnel
 
+from ._common import _validate_analytic_inputs
+
+
+def _check_values(start_freq, n_sf, n_freq, start_time, n_st, n_time, int_time):
+    """The kernels' run-time checks, for the inputs that are not traced.
+
+    JAX clamps a stencil that leaves its axis instead of failing.
+    """
+    for name, start, width, size in (("Frequency", start_freq, n_sf, n_freq),
+                                     ("Time", start_time, n_st, n_time)):
+        if not isinstance(start, jax.core.Tracer):
+            start, cell = np.asarray(start), np.arange(size)
+            if np.any((start < 0) | (start > cell) | (start + width <= cell) | (start + width > size)):
+                raise ValueError(f"{name} stencil must contain its cell and lie inside its axis")
+    if not isinstance(int_time, jax.core.Tracer):
+        int_time = np.asarray(int_time)
+        if not (np.isfinite(int_time) and int_time > 0):
+            raise ValueError("int_time must be finite and positive")
+
 
 class RFIAnalyticVisOpRef:
     """Pure JAX counterpart of :class:`RFIAnalyticVisOp`, with the same interface."""
+
+    mask_dtypes = (np.dtype(np.float32), np.dtype(np.float64))
 
     def __init__(self, n_ant, a1, a2):
         a1, a2 = np.asarray(a1), np.asarray(a2)
@@ -39,13 +60,16 @@ class RFIAnalyticVisOpRef:
 
     def eval(self, amp, phase, delay_us, w_freq, start_freq, g_time,
              start_time, dnu_mhz, int_time, freq_mhz, *, segments=2, terms=6,
-             cubic_terms=3, scratch_mb=None):
+             cubic_terms=3, scratch_mb=None, time_mask=None, freq_mask=None):
         """Return complex (n_bl, n_freq, n_time) visibilities.
 
         The arguments and options are those of :meth:`RFIAnalyticVisOp.eval`;
         scratch_mb is accepted for compatibility and ignored. The kernels'
         limits on coefficient counts and series lengths do not apply here.
+        The stencil starts and int_time have their values checked only when
+        they are not traced.
         """
+        given = start_freq, start_time, int_time  # converting under jit traces them
         # Like the compiled op, accept NumPy arrays: they cannot be indexed by
         # the traced cell index.
         amp, phase, delay_us, w_freq, start_freq, g_time, start_time, dnu_mhz, freq_mhz = map(
@@ -55,21 +79,24 @@ class RFIAnalyticVisOpRef:
                                 ("cubic_terms", cubic_terms, 0)):
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < lo:
                 raise ValueError(f"{name} must be a static integer >= {lo}")
+        int_time = jnp.asarray(int_time, dtype=None if hasattr(int_time, "dtype") else phase.dtype)
         if amp.ndim != 4:
             raise ValueError(f"Expected a rank-4 signal (n_ant, n_rfi, n_freq, n_time); got {amp.shape}")
         if amp.shape[0] != self.n_ant:
             raise ValueError(f"Expected {self.n_ant} antennas; got a signal of shape {amp.shape}")
-        if phase.shape != amp.shape:
-            raise ValueError(f"Expected phase shape {amp.shape}; got {phase.shape}")
-        if delay_us.ndim != 4 or delay_us.shape[:3] != (*amp.shape[:2], amp.shape[3]) or delay_us.shape[3] < 1:
-            raise ValueError(
-                f"Expected delay_us shape {(*amp.shape[:2], amp.shape[3])} + (n_path,); got {delay_us.shape}"
-            )
+        _, n_rfi, n_freq, n_time = amp.shape
+        time_mask = jnp.ones((n_rfi, n_time), bool) if time_mask is None else jnp.asarray(time_mask)
+        freq_mask = jnp.ones((n_rfi, n_freq), bool) if freq_mask is None else jnp.asarray(freq_mask)
+        if freq_mask.shape == (n_freq,):
+            freq_mask = jnp.broadcast_to(freq_mask, (n_rfi, n_freq))
+        _validate_analytic_inputs(amp, phase, delay_us, w_freq, start_freq, g_time, start_time,
+                                  dnu_mhz, int_time, freq_mhz, time_mask, freq_mask)
+        _check_values(given[0], w_freq.shape[1], n_freq, given[1], g_time.shape[1], n_time, given[2])
         stop = jax.lax.stop_gradient
-        int_time = jnp.asarray(int_time, dtype=None if hasattr(int_time, "dtype") else phase.dtype)
         return _analytic_vis(
             amp, phase, delay_us, stop(w_freq), start_freq, stop(g_time), start_time,
             stop(dnu_mhz), stop(int_time), stop(freq_mhz), self.a1, self.a2,
+            time_mask, freq_mask,
             segments=int(segments), terms=int(terms), cubic_terms=int(cubic_terms),
         )
 
@@ -184,7 +211,8 @@ def _quadratic_phase_moments(a, b, degree, terms):
 
 
 def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
-                  dnu_mhz, int_time, freqs_mhz, a1, a2, *, segments, terms, cubic_terms):
+                  dnu_mhz, int_time, freqs_mhz, a1, a2, time_mask, freq_mask, *,
+                  segments, terms, cubic_terms):
     """The visibilities (n_bl, n_freq, n_time), one time cell at a time.
 
     ``g_time[t,l,m]`` is the Lagrange basis in powers of x = 2*tau/T. Time
@@ -218,8 +246,14 @@ def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
 
     @functools.partial(jax.checkpoint, prevent_cse=False)
     def one_cell(t):
+        # The masks select output cells, so they apply to the interpolated
+        # signal: the stencils of visible cells read hidden neighbours. A
+        # hidden cell's phase and delay are zeroed as well, which keeps
+        # non-finite placeholders there out of the derivatives.
+        active = time_mask[:, t, None] & freq_mask  # (n_rfi, n_freq)
         # (n_ant, n_rfi, n_freq, n_int_freq, n_coef)
         amplitude = _fine_signal(amp, w_freq, start_freq, g_time[t], start_time[t])
+        amplitude = jnp.where(active[..., None, None], amplitude, 0)
         p, q = amplitude[a1], amplitude[a2].conj()
         if amp_degree == 0:
             product = p * q
@@ -235,9 +269,10 @@ def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
             product = jnp.einsum("...j,...mj->...m", p, shifted_q, precision=lax.Precision.HIGHEST)
 
         # The baseline's phase: (n_bl, n_rfi, n_freq, n_int_freq).
-        delay_cell = delay[:, :, t]  # (n_ant, n_rfi, n_path)
+        in_use = jnp.any(active, axis=1)[:, None]  # (n_rfi, 1)
+        delay_cell = jnp.where(in_use, delay[:, :, t], 0)  # (n_ant, n_rfi, n_path)
         bl_delay = delay_cell[a1] - delay_cell[a2]
-        phase_cell = phase[..., t]  # (n_ant, n_rfi, n_freq)
+        phase_cell = jnp.where(active, phase[..., t], 0)  # (n_ant, n_rfi, n_freq)
         phi = phase_cell[a1] - phase_cell[a2]
         phi0 = phi[..., None] + 2 * jnp.pi * dnu_mhz * bl_delay[..., 0, None, None]
         zero = jnp.zeros_like(bl_delay[..., 0])

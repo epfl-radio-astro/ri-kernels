@@ -132,6 +132,59 @@ def test_cubic_terms_zero_drops_the_cubic():
     assert np.max(np.abs(full - omitted)) > 1e-4
 
 
+@pytest.mark.parametrize("masks", ["time", "freq", "both", "shared"])
+def test_masks_match_quadrature(masks):
+    """Each source's own quadrature, kept only in the output cells it is active in."""
+    args = make_inputs(jnp.float64, jnp.complex128, n_rfi=3, n_freq=4)
+    a1, a2 = make_baselines(args[0].shape[0], shuffle=True)
+    time_mask = np.array([[0, 0, 1, 1, 0, 0], [1, 0, 0, 1, 1, 1], [0, 0, 0, 0, 0, 0]], bool)
+    freq_mask = np.array([[0, 1, 1, 0], [1, 0, 0, 1], [1, 1, 1, 1]], bool)
+    options = {
+        "time": dict(time_mask=time_mask), "freq": dict(freq_mask=freq_mask),
+        "both": dict(time_mask=time_mask, freq_mask=freq_mask), "shared": dict(freq_mask=freq_mask[0]),
+    }[masks]
+    active = np.ones((3, 4, 6), bool)
+    if "time_mask" in options:
+        active &= time_mask[:, None, :]
+    if "freq_mask" in options:
+        active &= np.broadcast_to(options["freq_mask"], (3, 4))[:, :, None]
+
+    value = reference(args, a1, a2, **options)
+
+    expected = sum(
+        np.where(active[r], quadrature(*(x[:, r:r + 1] for x in args[:3]), *args[3:], a1, a2), 0)
+        for r in range(3)
+    )
+    assert_close(value, expected, jnp.float64)
+
+
+def test_hidden_cells_ignore_non_finite_inputs():
+    """Placeholders in cells no visible output reads leave no trace, in the
+    value or in any gradient."""
+    args = make_inputs(jnp.float64, jnp.complex128, n_freq=4)
+    a1, a2 = make_baselines(args[0].shape[0])
+    ref = RFIAnalyticVisOpRef(args[0].shape[0], a1, a2)
+    # Source 0 is visible in the last two cells, whose stencils reach back to
+    # cell 3, and source 1 in all but the last channel.
+    time_mask = np.ones((2, 6), bool)
+    time_mask[0, :4] = False
+    freq_mask = np.ones((2, 4), bool)
+    freq_mask[1, 3] = False
+    clean = args[:3]
+    dirty = (clean[0].at[:, 0, :, :3].set(jnp.nan),
+             clean[1].at[:, 0, :, :4].set(jnp.nan).at[:, 1, 3].set(jnp.inf),
+             clean[2].at[:, 0, :4].set(jnp.nan))
+
+    def run(primals):
+        value, pullback = jax.vjp(
+            lambda *x: ref.eval(*x, *args[3:], time_mask=time_mask, freq_mask=freq_mask), *primals)
+        return value, *pullback(jnp.full_like(value, .7 - .2j))
+
+    for actual, expected in zip(run(dirty), run(clean)):
+        assert np.all(np.isfinite(expected))
+        np.testing.assert_array_equal(actual, expected)
+
+
 def test_derivatives_match_finite_differences():
     """The kernel tests take the reference's JAX derivatives as the truth.
 
@@ -237,13 +290,33 @@ def test_bad_options(options):
         RFIAnalyticVisOpRef(5, a1, a2).eval(*args, **options)
 
 
+@pytest.mark.parametrize("name,axis", [("time_mask", 3), ("freq_mask", 2)])
+def test_bad_masks(name, axis):
+    args = make_inputs(jnp.float64, jnp.complex128)
+    ref = RFIAnalyticVisOpRef(5, *make_baselines(5))
+
+    with pytest.raises(ValueError, match=f"{name} shape"):
+        ref.eval(*args, **{name: jnp.ones((1, 1), bool)})
+    with pytest.raises(TypeError, match="boolean mask"):
+        ref.eval(*args, **{name: jnp.ones((args[0].shape[1], args[0].shape[axis]))})
+
+
 @pytest.mark.parametrize("slot,value,match", [
     (0, jnp.zeros((5, 2, 3, 6, 1), jnp.complex128), "rank-4 signal"),
     (0, jnp.zeros((4, 2, 3, 6), jnp.complex128), "Expected 5 antennas"),
     (1, jnp.zeros((5, 2, 3, 5)), "phase shape"),
     (2, jnp.zeros((5, 2, 5, 4)), "delay_us shape"),
-    (2, jnp.zeros((5, 2, 6, 0)), "delay_us shape"),
-], ids=["rank", "antennas", "phase", "delay", "no-delay-orders"])
+    (2, jnp.zeros((5, 2, 6, 0)), "delay_us needs"),
+    (3, jnp.zeros((2, 3, 2)), "w_freq shape"),
+    (4, jnp.zeros(2, jnp.int32), "start_freq shape"),
+    (5, jnp.zeros((5, 3, 3)), "g_time shape"),
+    (5, jnp.zeros((6, 3, 0)), "g_time needs"),
+    (6, jnp.zeros(5, jnp.int32), "start_time shape"),
+    (7, jnp.zeros(1), "w_freq shape"),
+    (8, jnp.ones(1), "int_time must be a scalar"),
+    (9, jnp.zeros(1), "freq_mhz shape"),
+], ids=["rank", "antennas", "phase", "delay", "no-delay-orders", "w_freq", "start_freq", "g_time",
+        "no-coefficients", "start_time", "dnu_mhz", "int_time", "freq_mhz"])
 def test_bad_shapes(slot, value, match):
     args = make_inputs(jnp.float64, jnp.complex128)
     args[slot] = value
@@ -251,3 +324,35 @@ def test_bad_shapes(slot, value, match):
 
     with pytest.raises(ValueError, match=match):
         RFIAnalyticVisOpRef(5, a1, a2).eval(*args)
+
+
+@pytest.mark.parametrize("slot,dtype,match", [
+    (1, jnp.float32, "matched precision"), (3, jnp.float32, "got w_freq"),
+    (9, jnp.float32, "got freq_mhz"), (4, jnp.int64, "int32 start_freq"),
+], ids=["phase", "w_freq", "freq_mhz", "start_freq"])
+def test_bad_dtypes(slot, dtype, match):
+    args = make_inputs(jnp.float64, jnp.complex128)
+    args[slot] = args[slot].astype(dtype)
+
+    with pytest.raises(TypeError, match=match):
+        RFIAnalyticVisOpRef(5, *make_baselines(5)).eval(*args)
+
+
+@pytest.mark.parametrize("slot,change,match", [
+    (4, lambda x: x + 1, "Frequency stencil"), (6, lambda x: x + 3, "Time stencil"),
+    (6, lambda x: x - 1, "Time stencil"), (6, lambda x: x * 0, "Time stencil"),
+    (8, lambda x: -x, "finite and positive"), (8, lambda x: x * jnp.nan, "finite and positive"),
+], ids=["frequency", "past-the-end", "negative", "misses-its-cell", "negative-interval", "nan-interval"])
+def test_bad_values(slot, change, match):
+    args = make_inputs(jnp.float64, jnp.complex128)
+    ref = RFIAnalyticVisOpRef(5, *make_baselines(5))
+    jax.eval_shape(lambda amp: ref.eval(amp, *args[1:]), args[0])  # valid as they are
+    args[slot] = change(args[slot])
+
+    with pytest.raises(ValueError, match=match):
+        ref.eval(*args)
+    # Constants closed over by a jitted function are still checked; traced
+    # arguments have no values to check.
+    with pytest.raises(ValueError, match=match):
+        jax.eval_shape(lambda amp: ref.eval(amp, *args[1:]), args[0])
+    jax.eval_shape(ref.eval, *args)
