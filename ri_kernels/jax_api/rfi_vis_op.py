@@ -10,7 +10,7 @@ from jax.core import ShapedArray
 from jax.extend import core
 from jax.interpreters import ad, mlir, xla
 
-from ._common import _dtype_suffix
+from ._common import _baseline_indices, _dtype_suffix
 from ._lib import (
     _TAB_LIB,
     _TAB_LIB_CUDA,
@@ -67,20 +67,7 @@ class RFIVisOp:
             - a1_sorter, a2_sorter: Indices that would sort the a1 and a2 arrays
             - a1_start, a2_start: Starting positions for each antenna in the sorted arrays
         """
-        a1 = jnp.asarray(a1)
-        a2 = jnp.asarray(a2)
-        if (
-            n_ant < 1
-            or a1.ndim != 1
-            or a2.shape != a1.shape
-            or not jnp.issubdtype(a1.dtype, jnp.integer)
-            or not jnp.issubdtype(a2.dtype, jnp.integer)
-        ):
-            raise ValueError(
-                "Expected n_ant >= 1 and matching 1D integer antenna-index vectors"
-            )
-        self.a1 = a1.astype(jnp.int32)
-        self.a2 = a2.astype(jnp.int32)
+        self.a1, self.a2 = _baseline_indices(n_ant, a1, a2)
         (
             self.a1_sorter,
             self.a1_start,

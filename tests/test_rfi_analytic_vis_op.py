@@ -13,7 +13,6 @@ from helpers import (
     assert_analytic_close as assert_close,
     make_analytic_baselines as make_baselines,
     make_analytic_inputs as make_inputs,
-    per_satellite_masked_sum,
     upcast,
 )
 from ri_kernels.jax_api.rfi_analytic_vis_op import (
@@ -84,11 +83,13 @@ Results = namedtuple(
 
 
 @partial(jax.jit, static_argnames=("a1", "a2", "segments", "terms", "cubic_terms"))
-def _expected(args, amp_dot, phase_dot, delay_dot, g, *, a1, a2, segments, terms, cubic_terms):
+def _expected(args, amp_dot, phase_dot, delay_dot, g, *, a1, a2, segments, terms, cubic_terms,
+              time_mask, freq_mask):
     # The reference validates its baselines on the host, so they come in static.
     ref = RFIAnalyticVisOpRef(args[0].shape[0], np.asarray(a1, np.int32), np.asarray(a2, np.int32))
     fn = lambda amp, phase, delay: ref.eval(amp, phase, delay, *args[3:], segments=segments,
-                                            terms=terms, cubic_terms=cubic_terms)
+                                            terms=terms, cubic_terms=cubic_terms,
+                                            time_mask=time_mask, freq_mask=freq_mask)
     primals, zero = tuple(args[:3]), jnp.zeros_like
     value, full_jvp = jax.jvp(fn, primals, (amp_dot, phase_dot, delay_dot))
     amp_jvp = jax.jvp(fn, primals, (amp_dot, zero(phase_dot), zero(delay_dot)))[1]
@@ -98,12 +99,14 @@ def _expected(args, amp_dot, phase_dot, delay_dot, g, *, a1, a2, segments, terms
                    amp_bar, phase_bar, amp_bar, phase_bar, delay_bar)
 
 
-def expected(args, a1, a2, amp_dot, phase_dot, delay_dot, g, **options):
+def expected(args, a1, a2, amp_dot, phase_dot, delay_dot, g, *, time_mask=None, freq_mask=None,
+             **options):
     """The reference's Results, in float64 on the CPU."""
     with jax.default_device(CPU):
-        put = lambda x: jax.device_put(upcast(x), CPU)
+        put = lambda x: None if x is None else jax.device_put(upcast(x), CPU)
         return _expected(tuple(map(put, args)), put(amp_dot), put(phase_dot), put(delay_dot), put(g),
                          a1=tuple(np.asarray(a1).tolist()), a2=tuple(np.asarray(a2).tolist()),
+                         time_mask=put(time_mask), freq_mask=put(freq_mask),
                          **{**DEFAULT_OPTIONS, **options})
 
 
@@ -527,13 +530,10 @@ def test_cell_masks(pattern, real, complex_, device):
     if pattern in ("bands", "shared", "no_channels"):
         band = bands[0] if pattern == "shared" else bands
         options = dict(freq_mask=band)
-        active = jnp.broadcast_to(band, bands.shape)[:, :, None]
     elif pattern == "both":
         options = dict(time_mask=mask, freq_mask=bands)
-        active = jnp.asarray(mask[:, None, :] & bands[:, :, None])
     else:
         options = dict(time_mask=mask)
-        active = jnp.asarray(mask)
     # Sparse/reversed baselines and a partial tile. At 1 MiB the GPU
     # transpose reuses its partial buffers across chunks.
     args = make_inputs(real, complex_, n_ant=65, n_rfi=3,
@@ -542,16 +542,7 @@ def test_cell_masks(pattern, real, complex_, device):
     op = RFIAnalyticVisOp(65, a1, a2)
     da, dp, dd, g = perturbations(args, len(a1))
     actual = kernel_results(op, args, da, dp, dd, g, **options, scratch_mb=1)
-
-    def baseline(a, p, d):
-        return per_satellite_masked_sum(op, a, p, d, *args[3:], time_mask=active)
-    a, p, d = args[:3]
-    value, full_dot = jax.jvp(baseline, (a, p, d), (da, dp, dd))
-    amp_dot = jax.jvp(lambda x: baseline(x, p, d), (a,), (da,))[1]
-    phase_dot = jax.jvp(lambda x: baseline(a, x, d), (p,), (dp,))[1]
-    delay_dot = jax.jvp(lambda x: baseline(a, p, x), (d,), (dd,))[1]
-    bars = jax.vjp(baseline, a, p, d)[1](g)
-    reference = Results(value, amp_dot, phase_dot, delay_dot, full_dot, bars[0], bars[1], *bars)
+    reference = expected(args, a1, a2, da, dp, dd, g, **options)
     for result, expected_value in zip(actual, reference):
         assert_close(result, expected_value, real)
     if pattern in ("bands", "both", "shared"):
