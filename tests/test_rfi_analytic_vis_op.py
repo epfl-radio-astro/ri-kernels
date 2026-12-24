@@ -103,10 +103,10 @@ def expected(args, a1, a2, amp_dot, phase_dot, delay_dot, g, *, time_mask=None, 
              **options):
     """The reference's Results, in float64 on the CPU."""
     with jax.default_device(CPU):
-        put = lambda x: jax.device_put(upcast(x), CPU)
+        put = lambda x: None if x is None else jax.device_put(upcast(x), CPU)
         return _expected(tuple(map(put, args)), put(amp_dot), put(phase_dot), put(delay_dot), put(g),
                          a1=tuple(np.asarray(a1).tolist()), a2=tuple(np.asarray(a2).tolist()),
-                         time_mask=time_mask, freq_mask=freq_mask,
+                         time_mask=put(time_mask), freq_mask=put(freq_mask),
                          **{**DEFAULT_OPTIONS, **options})
 
 

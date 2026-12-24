@@ -116,6 +116,7 @@ def _take(x, index, axis):
 @_take.defjvp
 def _take_jvp(axis, primals, tangents):
     x, index = primals
+    axis %= x.ndim
     onehot = (index[..., None] == jnp.arange(x.shape[axis])).astype(x.dtype)
     tangent = jnp.tensordot(onehot, jnp.moveaxis(tangents[0], axis, 0), axes=(-1, 0),
                             precision=lax.Precision.HIGHEST)
