@@ -101,6 +101,28 @@ class RFIAnalyticVisOpRef:
         )
 
 
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _take(x, index, axis):
+    """``jnp.take(x, index, axis)``, with derivatives reproducible bit for bit.
+
+    The transpose of a gather with repeated indices is a scatter-add, whose
+    summation order XLA may vary from run to run. The tangent instead selects
+    through a one-hot matrix, whose transpose sums in a fixed order. The value
+    is still the plain gather, so entries it does not read cannot reach it.
+    """
+    return jnp.take(x, index, axis=axis)
+
+
+@_take.defjvp
+def _take_jvp(axis, primals, tangents):
+    x, index = primals
+    onehot = (index[..., None] == jnp.arange(x.shape[axis])).astype(x.dtype)
+    tangent = jnp.tensordot(onehot, jnp.moveaxis(tangents[0], axis, 0), axes=(-1, 0),
+                            precision=lax.Precision.HIGHEST)
+    tangent = jnp.moveaxis(tangent, tuple(range(index.ndim)), tuple(range(axis, axis + index.ndim)))
+    return jnp.take(x, index, axis=axis), tangent
+
+
 def _fine_signal(amp, w_freq, start_freq, g_time, start_time):
     """The signal of one time cell at every fine channel, as polynomials in x.
 
@@ -116,9 +138,11 @@ def _fine_signal(amp, w_freq, start_freq, g_time, start_time):
     idx_time = start_time + jnp.arange(n_st)  # (n_st,)
     idx_freq = start_freq[:, None] + jnp.arange(n_sf)  # (n_freq, n_sf)
     stencil = jnp.take(amp, idx_time, axis=3)  # (n_ant, n_rfi, n_freq, n_st)
-    stencil = jnp.take(stencil, idx_freq, axis=2)  # (n_ant, n_rfi, n_freq, n_sf, n_st)
-    # Separable weights: one table per axis.
-    return jnp.einsum("arfkl,fku,lm->arfum", stencil, w_freq, g_time)
+    # Neighbouring channels share stencil entries.
+    stencil = _take(stencil, idx_freq, 2)  # (n_ant, n_rfi, n_freq, n_sf, n_st)
+    # Separable weights: one table per axis. Full precision, so that float32
+    # contractions on GPU do not fall back to TF32.
+    return jnp.einsum("arfkl,fku,lm->arfum", stencil, w_freq, g_time, precision=lax.Precision.HIGHEST)
 
 
 def _linear_phase_moments(a, degree):
@@ -254,7 +278,7 @@ def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
         # (n_ant, n_rfi, n_freq, n_int_freq, n_coef)
         amplitude = _fine_signal(amp, w_freq, start_freq, g_time[t], start_time[t])
         amplitude = jnp.where(active[..., None, None], amplitude, 0)
-        p, q = amplitude[a1], amplitude[a2].conj()
+        p, q = _take(amplitude, a1, 0), _take(amplitude, a2, 0).conj()
         if amp_degree == 0:
             product = p * q
         else:
@@ -263,7 +287,7 @@ def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
             indices = orders[:, None] - jnp.arange(amp_degree + 1)
             shifted_q = jnp.where(
                 (indices >= 0) & (indices <= amp_degree),
-                q[..., jnp.clip(indices, 0, amp_degree)], 0,
+                _take(q, jnp.clip(indices, 0, amp_degree), q.ndim - 1), 0,
             )
             # (n_bl, n_rfi, n_freq, n_int_freq, degree + 1)
             product = jnp.einsum("...j,...mj->...m", p, shifted_q, precision=lax.Precision.HIGHEST)
@@ -271,9 +295,9 @@ def _analytic_vis(amp, phase, delay, w_freq, start_freq, g_time, start_time,
         # The baseline's phase: (n_bl, n_rfi, n_freq, n_int_freq).
         in_use = jnp.any(active, axis=1)[:, None]  # (n_rfi, 1)
         delay_cell = jnp.where(in_use, delay[:, :, t], 0)  # (n_ant, n_rfi, n_path)
-        bl_delay = delay_cell[a1] - delay_cell[a2]
+        bl_delay = _take(delay_cell, a1, 0) - _take(delay_cell, a2, 0)
         phase_cell = jnp.where(active, phase[..., t], 0)  # (n_ant, n_rfi, n_freq)
-        phi = phase_cell[a1] - phase_cell[a2]
+        phi = _take(phase_cell, a1, 0) - _take(phase_cell, a2, 0)
         phi0 = phi[..., None] + 2 * jnp.pi * dnu_mhz * bl_delay[..., 0, None, None]
         zero = jnp.zeros_like(bl_delay[..., 0])
         d1 = bl_delay[..., 1] if n_path > 1 else zero
