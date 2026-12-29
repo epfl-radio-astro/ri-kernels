@@ -140,11 +140,31 @@ def test_mixed_precision_is_rejected():
     [
         ((5, 3, 2, 3, 2), (5, 3, 2, 3, 2), "rfi_amp_fine of shape"),
         ((5, 3, 2, 3, 2, 3), (5, 3, 2, 3, 2, 4), "rfi_phase of shape"),
+        ((6, 3, 2, 3, 2, 3), (6, 3, 2, 3, 2, 3), "Expected 5 antennas"),
     ],
-    ids=["rank", "phase-mismatch"],
+    ids=["rank", "phase-mismatch", "antennas"],
 )
 def test_bad_shapes(amp_shape, phase_shape, match):
     a1, a2 = make_baselines(5)
 
     with pytest.raises(ValueError, match=match):
         RFIVisOpRef(5, a1, a2).eval(jnp.zeros(amp_shape, jnp.complex128), jnp.zeros(phase_shape))
+
+
+@pytest.mark.parametrize("n_ant,a1,a2", [
+    (5, [0, 1], [1]), (5, [0, 5], [1, 2]), (5, [0], [-1]), (5, [0.], [1.]), (5, [[0]], [[1]]),
+    (0, np.array([], int), np.array([], int)),
+], ids=["mismatched", "too-large", "negative", "float", "rank", "no-antennas"])
+def test_bad_baselines(n_ant, a1, a2):
+    with pytest.raises(ValueError, match="antenna-index"):
+        RFIVisOpRef(n_ant, np.asarray(a1), np.asarray(a2))
+
+
+def test_traced_baselines():
+    shape = DEFAULT_SHAPE
+    a1, a2 = make_baselines(shape.n_ant)
+    amp, phase = make_signal(shape, PRECISIONS[1])
+
+    value = jax.jit(lambda i, j: RFIVisOpRef(shape.n_ant, i, j).eval(amp, phase))(a1, a2)
+
+    assert_close(value, RFIVisOpRef(shape.n_ant, a1, a2).eval(amp, phase), PRECISIONS[1])
